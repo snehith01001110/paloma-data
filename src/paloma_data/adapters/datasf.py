@@ -11,6 +11,12 @@ from paloma_data.models import SourceRecord
 from paloma_data.taxonomy import classify_datasf
 
 
+# DataSF moved its Socrata API from data.sfgov.org to data.sf.gov in September 2026 and now
+# answers the old host with a permanent redirect. Clients follow redirects so a future host move
+# degrades to a log line instead of silently stopping the regulatory refresh.
+DATASF_API_ORIGIN = "https://data.sf.gov"
+
+
 class DataSFAdapter:
     source = "datasf"
     max_page_attempts = 3
@@ -18,12 +24,16 @@ class DataSFAdapter:
     def __init__(self, dataset_id: str = "g8m3-pdis", page_size: int = 5000) -> None:
         self.dataset_id = dataset_id
         self.page_size = page_size
-        self.base_url = f"https://data.sfgov.org/resource/{dataset_id}.json"
+        self.base_url = f"{DATASF_API_ORIGIN}/resource/{dataset_id}.json"
 
     def backfill(self) -> Iterator[SourceRecord]:
         offset = 0
         timeout = httpx.Timeout(120.0, connect=20.0)
-        with httpx.Client(timeout=timeout, headers={"User-Agent": "paloma-data/0.1"}) as client:
+        with httpx.Client(
+            timeout=timeout,
+            headers={"User-Agent": "paloma-data/0.1"},
+            follow_redirects=True,
+        ) as client:
             while True:
                 rows = self._fetch_page(client, offset)
                 if not rows:

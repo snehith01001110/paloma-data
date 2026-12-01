@@ -8,7 +8,7 @@ on:
         required: true
         default: status
         type: choice
-        options: [status, coverage, live-details-health, resolve-fields, review-field-conflict, observe-establishment-field, resolve-match-reviews, attest, reevaluate, discover, verify, audit, stage, neighborhoods, open-attributes, trial-verified, provider-links, provider-audit, queue-refresh, queue-refresh-all, queue-work, queue-status, deploy-worker]
+        options: [status, coverage, catalog-health, live-details-health, resolve-fields, review-field-conflict, observe-establishment-field, resolve-match-reviews, attest, reevaluate, discover, verify, audit, stage, neighborhoods, open-attributes, trial-verified, provider-links, provider-audit, queue-refresh, queue-refresh-all, queue-work, queue-status, deploy-worker]
       source:
         description: Source for stage
         required: false
@@ -56,12 +56,11 @@ on:
         default: ''
         type: string
   schedule:
-    # High-risk regulatory status must remain inside the seven-day freshness contract.
-    - cron: '30 14 * * 1,4'
-    # Durable/open sources change slowly. Refresh monthly without discovering or publishing venues.
-    - cron: '30 14 1 * *'
-    # Queue the fail-closed lease sweep shortly before the daily managed worker runs.
-    - cron: '45 14 * * *'
+    # One daily trigger. Separate cron entries share the concurrency group below, and GitHub keeps
+    # only one pending run per group, so overlapping schedules used to cancel maintenance silently.
+    # `maintenance-plan` decides from source age what is due, so a failed or skipped run is
+    # retried the next day instead of waiting for the next twice-weekly or monthly slot.
+    - cron: '30 14 * * *'
 
 permissions:
   contents: read
@@ -91,55 +90,86 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: ./.github/actions/setup-data-worker
-      - name: Monthly durable evidence refresh for the existing cohort
-        if: github.event_name == 'schedule' && github.event.schedule == '30 14 1 * *'
+      - name: Scheduled maintenance
+        if: github.event_name == 'schedule'
         shell: bash
         run: |
-          paloma-data sync-government
-          if [ -z "$FSQ_CATALOG_URI" ] || [ -z "$FSQ_CATALOG_TOKEN" ] || [ -z "$FSQ_PLACES_TABLE" ]; then
-            echo "FSQ OS is not configured; snapshot intentionally skipped"
-          else
-            paloma-data stage-source fsq --mode full
-          fi
-          paloma-data stage-source overture --mode full
-          paloma-data stage-source wikidata --mode full
-          paloma-data sync-neighborhoods
-          paloma-data enrich-open-attributes
-          if [ -n "$FSQ_PLACES_API_KEY" ] && [ "$FSQ_SERVER_STORAGE_LICENSED" = "true" ]; then
-            paloma-data catalog-verify --limit 250 --existing-only
-          else
-            echo "Licensed server retention is not configured; proprietary verification skipped"
-          fi
-          paloma-data resolve-fields
-          paloma-data pipeline-enqueue-catalog --include-suppressed --limit 50000
-          if [ -n "$YELP_API_KEY" ]; then
-            paloma-data pipeline-enqueue-provider-links --limit 250
-          else
-            echo "Yelp is not configured; proactive durable-ID sync skipped"
-          fi
-          paloma-data field-coverage
+          # Every task runs even when an earlier one fails: lease renewal and the expiry sweep
+          # must never depend on an upstream download succeeding. Failures are annotated and
+          # fail the job at the end so they stay visible.
+          set +e
+          set -uo pipefail
+          failures=()
+          step() {
+            echo "::group::$*"
+            "$@"
+            local status=$?
+            echo "::endgroup::"
+            if [ "$status" -ne 0 ]; then
+              echo "::error title=Maintenance step failed::$* exited with ${status}"
+              failures+=("$*")
+            fi
+          }
 
-      - name: Twice-weekly regulatory reconciliation
-        if: github.event_name == 'schedule' && github.event.schedule == '30 14 * * 1,4'
-        shell: bash
-        run: |
-          paloma-data sync-government
-          paloma-data resolve-fields
-          paloma-data pipeline-enqueue-catalog --include-suppressed --limit 50000
-          paloma-data field-coverage
+          plan="$(paloma-data maintenance-plan)"
+          if [ $? -ne 0 ]; then
+            echo "::error title=Maintenance step failed::paloma-data maintenance-plan"
+            failures+=("paloma-data maintenance-plan")
+            plan=""
+          fi
+          echo "Due maintenance tasks:"
+          echo "${plan:-none}"
+          due() { grep -qx "$1" <<<"$plan"; }
 
-      - name: Daily safety sweep enqueue
-        if: github.event_name == 'schedule' && github.event.schedule == '45 14 * * *'
-        run: |
-          # Remove expired durable fields before the app's next normal usage window,
-          # then queue the broader publication-lease sweep.
-          paloma-data resolve-fields
-          paloma-data pipeline-enqueue-sweep
-          paloma-data hours-review-queue --limit 1000
+          refreshed_evidence=false
+          if due regulatory; then
+            step paloma-data sync-government
+            refreshed_evidence=true
+          fi
+          durable=false
+          for source in fsq overture wikidata; do
+            if due "$source"; then
+              step paloma-data stage-source "$source" --mode full
+              durable=true
+            fi
+          done
+          if due neighborhoods; then
+            step paloma-data sync-neighborhoods
+            durable=true
+          fi
+          if [ "$durable" = true ]; then
+            step paloma-data enrich-open-attributes
+            refreshed_evidence=true
+          fi
+          if due licensed-verification; then
+            step paloma-data catalog-verify --limit 250 --existing-only
+            refreshed_evidence=true
+          fi
+          step paloma-data resolve-fields
+          if [ "$refreshed_evidence" = true ]; then
+            step paloma-data pipeline-enqueue-catalog --include-suppressed --limit 50000
+          fi
+          # Renew leases with two weeks of runway left, then sweep lapsed ones. The managed
+          # worker enqueues the same deduplicated work on its own schedule as well.
+          step paloma-data pipeline-enqueue-sweep
+          if due provider-links; then
+            step paloma-data pipeline-enqueue-provider-links --limit 250
+          fi
+          step paloma-data hours-review-queue --limit 1000
+          step paloma-data field-coverage
+
+          if [ "${#failures[@]}" -gt 0 ]; then
+            printf 'Failed maintenance step: %s\n' "${failures[@]}"
+            exit 1
+          fi
 
       - name: Validate consumer live-details eligibility
-        if: github.event_name == 'schedule'
+        if: ${{ !cancelled() && github.event_name == 'schedule' }}
         run: paloma-data live-details-health --require-healthy
+
+      - name: Validate catalog continuity
+        if: ${{ !cancelled() && github.event_name == 'schedule' }}
+        run: paloma-data catalog-health --require-healthy
 
       - name: Authenticate deployment workflow to Google Cloud
         if: github.event_name == 'workflow_dispatch' && inputs.action == 'deploy-worker'
@@ -186,6 +216,9 @@ jobs:
               ;;
             coverage)
               paloma-data field-coverage
+              ;;
+            catalog-health)
+              paloma-data catalog-health --require-healthy
               ;;
             live-details-health)
               paloma-data live-details-health --require-healthy

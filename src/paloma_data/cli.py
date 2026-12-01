@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import asdict
+from datetime import datetime, timezone
 import hashlib
 from pathlib import Path
 from typing import Any
@@ -21,6 +22,7 @@ from paloma_data.adapters.foursquare_api import FoursquarePlacesAPI
 from paloma_data.adapters.yelp import YelpPlacesAPI
 from paloma_data.attribute_enrichment import OpenAttributeEnricher
 from paloma_data.catalog import CATALOG_DECISION_VERSION
+from paloma_data.catalog_health import catalog_health as evaluate_catalog_health
 from paloma_data.candidate_observations import load_candidate_observation_manifest
 from paloma_data.catalog_pipeline import CatalogPipeline
 from paloma_data.catalog_repository import (
@@ -30,7 +32,11 @@ from paloma_data.catalog_repository import (
 from paloma_data.config import Settings
 from paloma_data.contributions import ContributionReviewer
 from paloma_data.db import Database
-from paloma_data.expansion import ExpansionBlocked, ExpansionGate
+from paloma_data.expansion import (
+    ExpansionBlocked,
+    ExpansionGate,
+    load_expansion_manifest,
+)
 from paloma_data.evidence_ledger import append_manual_establishment_observation
 from paloma_data.geocoding import AddressGeocoder
 from paloma_data.field_resolution import FieldResolver
@@ -43,7 +49,14 @@ from paloma_data.jobs import (
     catalog_refresh_requests,
     default_requester,
     default_worker_id,
+    emit_event,
+    safe_error_summary,
     utc_now_iso,
+)
+from paloma_data.maintenance import (
+    enqueue_catalog_maintenance,
+    plan_scheduled_maintenance,
+    source_completion_times,
 )
 from paloma_data.media_discovery import (
     EstablishmentMediaTarget,
@@ -162,15 +175,28 @@ def sync(
 
 @app.command("sync-government")
 def sync_government() -> None:
-    """Refresh ABC/DataSF evidence; negative changes withdraw but never create public rows."""
+    """Refresh ABC/DataSF evidence; negative changes withdraw but never create public rows.
+
+    Each source is isolated: one failing upstream must not stop the other snapshot or the
+    re-evaluation that applies whatever evidence did arrive. The command still exits nonzero so
+    the failure stays visible.
+    """
     settings, _, stager, catalog = _components()
-    results: dict[str, Any] = {"publication_created": False}
+    results: dict[str, Any] = {"publication_created": False, "failed_sources": []}
     for source in ("ca_abc", "datasf"):
-        adapter = _adapter(source, settings)
-        results[source] = stager.run_snapshot(source, "incremental", adapter.incremental())
+        try:
+            adapter = _adapter(source, settings)
+            results[source] = stager.run_snapshot(
+                source, "incremental", adapter.incremental()
+            )
+        except Exception as exc:
+            results["failed_sources"].append(source)
+            results[source] = {"status": "failed", "error": safe_error_summary(exc)}
     results["geocode"] = _geocode_only(catalog.db)
     results["reevaluation"] = catalog.reevaluate(city=None, limit=50_000)
     typer.echo(json.dumps(results, indent=2, sort_keys=True))
+    if results["failed_sources"]:
+        raise typer.Exit(code=1)
 
 
 @app.command("resolve-fields")
@@ -1344,26 +1370,48 @@ def pipeline_enqueue_catalog(
 def pipeline_enqueue_sweep(
     max_attempts: int = typer.Option(5, min=1, max=25),
 ) -> None:
-    """Queue the fail-closed verification-expiry sweep."""
+    """Queue due lease renewals, then the fail-closed verification-expiry sweep."""
     _, db, _, _ = _components()
-    queue = PipelineQueue(db)
-    run_id = queue.create_run(
-        "catalog_sweep",
+    result = enqueue_catalog_maintenance(
+        db,
         requested_by=default_requester(),
-        metadata={"enqueued_at": utc_now_iso()},
+        max_attempts=max_attempts,
     )
-    counts = queue.enqueue_many(
-        run_id,
-        [
-            JobRequest(
-                job_type="catalog_sweep",
-                dedupe_key="catalog_sweep",
-                payload={},
-                max_attempts=max_attempts,
-            )
-        ],
+    typer.echo(json.dumps(result, indent=2, sort_keys=True))
+
+
+@app.command("maintenance-plan")
+def maintenance_plan() -> None:
+    """Print the scheduled maintenance tasks that are due now, one per line."""
+    settings, db, _, _ = _components()
+    with db.connection() as conn:
+        completed_at = source_completion_times(conn)
+    tasks = plan_scheduled_maintenance(
+        completed_at,
+        now=datetime.now(timezone.utc),
+        fsq_bulk_configured=_fsq_bulk_configured(settings),
+        licensed_verification_configured=bool(
+            settings.fsq_places_api_key and settings.fsq_server_storage_licensed
+        ),
+        yelp_configured=bool(settings.yelp_api_key),
     )
-    typer.echo(json.dumps({"run_id": run_id, **counts}, indent=2, sort_keys=True))
+    for task in tasks:
+        typer.echo(task)
+
+
+@app.command("catalog-health")
+def catalog_health_command(
+    require_healthy: bool = typer.Option(
+        False,
+        help="Exit nonzero when any catalog continuity check fails",
+    ),
+) -> None:
+    """Check lease runway, lapses, mass suppression, at-risk leases, and source freshness."""
+    _, db, _, _ = _components()
+    result = _catalog_health_report(db)
+    typer.echo(json.dumps(result, indent=2, sort_keys=True, default=str))
+    if require_healthy and not result["healthy"]:
+        raise typer.Exit(code=1)
 
 
 @app.command("pipeline-enqueue-provider-links")
@@ -1417,9 +1465,37 @@ def pipeline_worker(
         False,
         help="Exit non-zero when a job remains retrying or is dead-lettered",
     ),
+    enqueue_maintenance: bool = typer.Option(
+        False,
+        help="Queue due lease renewals and the expiry sweep before draining",
+    ),
+    report_catalog_health: bool = typer.Option(
+        False,
+        help="Log a structured catalog_health event after draining, for production alerting",
+    ),
 ) -> None:
     """Consume reviewed background job types from the private durable queue."""
     settings, db, _, _ = _components()
+    maintenance_failed = False
+    if enqueue_maintenance:
+        # The managed scheduler is the primary renewal trigger, so renewal keeps running even if
+        # the GitHub schedule stops. A failure here must not prevent draining queued work.
+        try:
+            emit_event(
+                {
+                    "event": "maintenance_enqueued",
+                    **enqueue_catalog_maintenance(db, requested_by=default_requester()),
+                }
+            )
+        except Exception as exc:
+            maintenance_failed = True
+            emit_event(
+                {
+                    "event": "maintenance_enqueue_failed",
+                    "severity": "ERROR",
+                    "error": safe_error_summary(exc),
+                }
+            )
     queue = PipelineQueue(db)
     worker = PipelineWorker(
         queue,
@@ -1435,7 +1511,18 @@ def pipeline_worker(
         idle_timeout_seconds=idle_timeout_seconds,
     )
     typer.echo(json.dumps(result, indent=2, sort_keys=True, default=str))
-    if fail_on_error and (result["unresolved_retries"] or result["dead"]):
+    if report_catalog_health:
+        health = _catalog_health_report(db)
+        emit_event(
+            {
+                "event": "catalog_health",
+                "severity": "INFO" if health["healthy"] else "ERROR",
+                **health,
+            }
+        )
+    if maintenance_failed or (
+        fail_on_error and (result["unresolved_retries"] or result["dead"])
+    ):
         raise typer.Exit(code=1)
 
 
@@ -2219,6 +2306,21 @@ def _fsq_bulk_configured(settings: Settings) -> bool:
         and settings.fsq_catalog_token
         and settings.fsq_places_table
     )
+
+
+def _catalog_health_report(db: Database) -> dict[str, Any]:
+    """Return catalog health; an error in the check itself is reported as unhealthy."""
+    try:
+        return evaluate_catalog_health(
+            db,
+            source_freshness_days=load_expansion_manifest().required_source_freshness_days,
+        )
+    except Exception as exc:
+        return {
+            "healthy": False,
+            "problems": ["health_check_failed"],
+            "error": safe_error_summary(exc),
+        }
 
 
 def _geocode_only(db: Database) -> dict[str, Any]:

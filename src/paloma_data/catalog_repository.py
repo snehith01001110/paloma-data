@@ -916,6 +916,69 @@ class CatalogRepository:
         ).fetchall()
         return [str(row["id"]) for row in rows]
 
+    def lease_renewal_candidate_ids(
+        self,
+        conn: psycopg.Connection,
+        *,
+        renewal_window_days: int,
+        lapsed_retry_days: int,
+        limit: int,
+    ) -> list[str]:
+        """Select materialized identities whose verification lease needs a fresh decision.
+
+        Published leases are re-decided while they still have runway, so a single failed run
+        never hides a venue. Rows withdrawn only because a lease lapsed are retried for a
+        bounded period; a refresh may republish them but can never publish a new identity.
+        """
+        rows = conn.execute(
+            """
+            select e.catalog_candidate_id::text as id
+            from public.establishments e
+            where e.catalog_candidate_id is not null
+              and (
+                (
+                  e.publication_state = 'published'
+                  and (
+                    e.verification_expires_at is null
+                    or e.verification_expires_at <= now() + make_interval(days => %s)
+                  )
+                )
+                or (
+                  e.publication_state = 'suppressed'
+                  and starts_with(e.publication_reason, 'verification_expired')
+                  and e.verification_expires_at > now() - make_interval(days => %s)
+                )
+              )
+            order by (e.publication_state = 'published') desc,
+                     e.verification_expires_at asc nulls first,
+                     e.id
+            limit %s
+            """,
+            (renewal_window_days, lapsed_retry_days, limit),
+        ).fetchall()
+        return [str(row["id"]) for row in rows]
+
+    def expired_publication_candidate_ids(
+        self,
+        conn: psycopg.Connection,
+        *,
+        limit: int,
+    ) -> list[str]:
+        """Published identities whose lease has already lapsed and must be re-decided now."""
+        rows = conn.execute(
+            """
+            select e.catalog_candidate_id::text as id
+            from public.establishments e
+            where e.publication_state = 'published'
+              and e.catalog_candidate_id is not null
+              and (e.verification_expires_at is null or e.verification_expires_at <= now())
+            order by e.verification_expires_at asc nulls first, e.id
+            limit %s
+            """,
+            (limit,),
+        ).fetchall()
+        return [str(row["id"]) for row in rows]
+
     def materialized_publication(
         self,
         conn: psycopg.Connection,

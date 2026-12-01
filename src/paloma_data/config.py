@@ -69,7 +69,7 @@ class Settings:
             ),
             sf_neighborhoods_url=os.getenv(
                 "SF_NEIGHBORHOODS_URL",
-                "https://data.sfgov.org/resource/gfpk-269f.geojson?$limit=5000",
+                "https://data.sf.gov/resource/gfpk-269f.geojson?$limit=5000",
             ),
             allowed_countries=_csv_set(os.getenv("PALOMA_COUNTRIES", "US")),
             allowed_regions=_csv_set(os.getenv("PALOMA_REGIONS", "CA")),

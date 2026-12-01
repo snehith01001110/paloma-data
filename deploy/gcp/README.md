@@ -42,7 +42,7 @@ After the first deployment:
 GCP_PROJECT_ID=paloma-506006 GCP_REGION=us-west1 deploy/gcp/configure-scheduler.sh
 ```
 
-Configure the verified operator destination and the three production alert policies:
+Configure the verified operator destination and the four production alert policies:
 
 ```bash
 GCP_PROJECT_ID=paloma-506006 \
@@ -52,11 +52,15 @@ deploy/gcp/configure-monitoring.sh
 
 The first invocation sends a Google Cloud verification code to the address. Until the recipient
 verifies that code, the channel exists but cannot deliver incidents. The policies alert on failed
-Cloud Run executions, a missing completion for 23 hours, and structured worker telemetry showing
-dead work or a queue age above 36 hours.
+Cloud Run executions, a missing completion for 23 hours, structured worker telemetry showing dead
+work or a queue age above 36 hours, and a `catalog_health` event reporting that the published
+catalog is not being kept verified (see
+[production pipeline operations](../../docs/production-pipeline.md#catalog-continuity)).
 
-GitHub enqueues scheduled work; the Cloud Run job is the scheduled consumer. The shared pgmq leases
-and deduplication keys keep manual recovery executions safe.
+Each worker execution first queues due lease renewals and the expiry sweep, then drains the
+queue, then logs catalog health. Renewal therefore depends only on Cloud Scheduler, Cloud Run, and
+Postgres. GitHub additionally enqueues source refreshes and the same deduplicated maintenance work.
+The shared pgmq leases and deduplication keys keep overlapping and manual recovery executions safe.
 
 The job claims batches of ten and processes at most 5,000 messages per invocation. It runs every
 12 hours and scales to zero between runs. Delayed

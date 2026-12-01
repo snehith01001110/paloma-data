@@ -15,7 +15,7 @@ from paloma_data.normalizers import normalize_name
 
 
 SF_FIND_NEIGHBORHOODS_URL = (
-    "https://data.sfgov.org/resource/gfpk-269f.geojson?$limit=5000"
+    "https://data.sf.gov/resource/gfpk-269f.geojson?$limit=5000"
 )
 
 
@@ -60,6 +60,7 @@ class DataSFNeighborhoodAdapter:
         self.client = client or httpx.Client(
             timeout=httpx.Timeout(60.0, connect=10.0),
             headers={"User-Agent": "paloma-data/0.4"},
+            follow_redirects=True,
         )
 
     def close(self) -> None:
