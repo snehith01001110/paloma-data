@@ -49,6 +49,9 @@ CLI no longer calls that path, and code pushes no longer trigger data rebuilds.
    or (c) a licensed provider/manual attestation passing identity, operation, access, name, and
    type checks. Restaurant and manufacturer licenses cannot use path (a).
 7. The resulting verification lease is unexpired and every persisted field has storage rights.
+   A manual attestation's lease carries forward in 45-day steps, for at most a year after the human
+   review, while the reviewed FSQ identity, name, and address are unchanged and every other gate
+   still passes (see [catalog continuity](docs/production-pipeline.md#catalog-continuity)).
 8. Every required materialization field is present.
 
 Overture, DataSF, and Wikidata may discover, corroborate, or enrich. None can publish a place on

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import urlsplit
@@ -27,6 +27,9 @@ FSQ_OS_FRESHNESS_DAYS = 365
 DEFAULT_PROVIDER_LEASE_DAYS = 45
 DEFAULT_MANUAL_LEASE_DAYS = 90
 DEFAULT_OPEN_EVIDENCE_LEASE_DAYS = 45
+# A human review carries forward on unchanged evidence for at most a year; then a human reviews
+# the venue again.
+MANUAL_CONTINUITY_MAX_DAYS = 365
 
 PUBLIC_BAR_LICENSES = frozenset({"40", "42", "48", "61"})
 PUBLIC_EATING_PLACE_LICENSES = frozenset({"41", "47", "87"})
@@ -311,6 +314,22 @@ def decide_candidate(
     verification = (
         max(passing, key=lambda item: _utc(item.verified_at)) if passing else None
     )
+    # A reviewed manual attestation may carry forward while the exact evidence it reviewed is
+    # unchanged. It takes over only when it extends the lease, so renewal happens before the
+    # original 90-day lease lapses instead of after.
+    continued = _continued_manual_attestation(
+        latest_verifications,
+        chosen,
+        now=current_time,
+    )
+    if continued is not None and (
+        verification is None
+        or (
+            verification.verifier == "manual"
+            and _utc(continued.expires_at) > _utc(verification.expires_at)
+        )
+    ):
+        verification = continued
     # A retained provider check or explicit Paloma attestation may correct a coarse FSQ OS type.
     # The verification is bound to this exact FSQ identity and must pass every hard check; the
     # corrected type still has to be compatible with an exact ACTIVE ABC license below.
@@ -421,7 +440,11 @@ def decide_candidate(
     return CatalogDecision(
         state="verified",
         reason=f"all_hard_gates_passed:{CATALOG_DECISION_VERSION}",
-        reasons=("all_hard_gates_passed",),
+        reasons=(
+            ("all_hard_gates_passed", "manual_attestation_continued")
+            if verification is continued
+            else ("all_hard_gates_passed",)
+        ),
         identity_confidence=identity_confidence,
         verification_tier=verification.verification_tier,
         verified_at=_utc(verification.verified_at),
@@ -787,6 +810,69 @@ def _open_evidence_verification(
         verified_at=now,
         expires_at=expires_at,
     )
+
+
+def _continued_manual_attestation(
+    latest_verifications: list[VerificationEvidence],
+    anchor: SourceRecord,
+    *,
+    now: datetime,
+) -> VerificationEvidence | None:
+    """Carry a reviewed attestation forward while the evidence it reviewed is unchanged.
+
+    A reviewer attested five hard facts about one exact FSQ identity. The lease may continue in
+    open-evidence-sized steps only while that identity is still a current, consumer-facing,
+    open FSQ place under the same reviewed name and address; the caller still requires an exact
+    ACTIVE ABC license compatible with the reviewed type and every other hard gate. A later
+    failing review, an identity override, or a review older than the continuity cap always
+    requires a human again.
+    """
+    reviewed = [
+        item
+        for item in latest_verifications
+        if item.verifier == "manual"
+        and item.verification_tier == "manual"
+        and item.storage_policy == "manual"
+        and item.outcome == "pass"
+        and item.verifier_record_id == anchor.source_record_id
+        and REQUIRED_VERIFICATION_CHECKS.issubset(
+            {key for key, value in item.checks.items() if value is True}
+        )
+        and not item.permitted_snapshot.get("_attestation", {}).get("identity_override")
+    ]
+    if not reviewed:
+        return None
+    attestation = max(reviewed, key=lambda item: _utc(item.verified_at))
+    reviewed_at = _utc(attestation.verified_at)
+    if reviewed_at > now or now - reviewed_at >= timedelta(
+        days=MANUAL_CONTINUITY_MAX_DAYS
+    ):
+        return None
+    if (
+        anchor.source != "fsq"
+        or anchor.source_status != "open"
+        or not anchor.consumer_facing
+        or set(anchor.quality_flags) & HARD_NEGATIVE_FLAGS
+        or anchor.source_updated_at is None
+        or not _fresh(anchor.source_updated_at, now, FSQ_OS_FRESHNESS_DAYS)
+    ):
+        return None
+    snapshot = attestation.permitted_snapshot
+    if normalize_name(str(snapshot.get("name") or "")) != normalize_name(anchor.name):
+        return None
+    if normalize_address(str(snapshot.get("address") or "")) != normalize_address(
+        anchor.address
+    ):
+        return None
+    expires_at = min(
+        now + timedelta(days=DEFAULT_OPEN_EVIDENCE_LEASE_DAYS),
+        reviewed_at + timedelta(days=MANUAL_CONTINUITY_MAX_DAYS),
+        _utc(anchor.source_updated_at) + timedelta(days=FSQ_OS_FRESHNESS_DAYS),
+    )
+    if expires_at <= now:
+        return None
+    # The reviewed time stays the human review time; only the lease moves forward.
+    return replace(attestation, expires_at=expires_at)
 
 
 def _record_snapshot(record: SourceRecord) -> dict[str, Any]:
