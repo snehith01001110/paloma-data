@@ -76,7 +76,7 @@ gcloud run jobs deploy "${PALOMA_WORKER_JOB}" \
   --task-timeout=3600s \
   --cpu=1 \
   --memory=1Gi \
-  --args="pipeline-worker,--drain,--max-jobs,5000,--batch-size,10,--visibility-seconds,900,--poll-seconds,2,--fail-on-error" \
+  --args="pipeline-worker,--enqueue-maintenance,--drain,--max-jobs,5000,--batch-size,10,--visibility-seconds,900,--poll-seconds,2,--fail-on-error,--report-catalog-health" \
   --env-vars-file="${script_directory}/worker-env.yaml" \
   --set-secrets="SUPABASE_DB_URL=${GCP_DB_SECRET}:${db_secret_version},YELP_API_KEY=${GCP_YELP_SECRET}:${yelp_secret_version}" \
   --labels="app=paloma-data,component=pipeline-worker,managed-by=github-actions" \

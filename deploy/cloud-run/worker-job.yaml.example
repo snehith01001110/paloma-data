@@ -20,6 +20,7 @@ spec:
             - image: REGION-docker.pkg.dev/PROJECT_ID/REPOSITORY/paloma-data@sha256:DIGEST
               args:
                 - pipeline-worker
+                - --enqueue-maintenance
                 - --drain
                 - --max-jobs
                 - "5000"
@@ -28,6 +29,7 @@ spec:
                 - --idle-timeout-seconds
                 - "120"
                 - --fail-on-error
+                - --report-catalog-health
               env:
                 - name: PALOMA_PIPELINE_REQUESTER
                   value: cloud_run_scheduler

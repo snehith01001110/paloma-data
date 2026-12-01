@@ -1,0 +1,31 @@
+{
+  "displayName": "Paloma catalog continuity unhealthy",
+  "documentation": {
+    "content": "The managed worker reported `catalog_health` with `healthy=false`. Its `problems` field names the failing checks: `source_stale:<source>` (a bulk snapshot is older than its freshness contract), `renewal_overdue` (an open-evidence lease has under a week of runway), `leases_at_risk` (a manual or provider lease expires within two weeks and current evidence cannot renew it, so it needs re-attestation), `lapsed_24h` or `expired_unswept` (venues lost or kept visible past their lease), `mass_suppression_24h`, or `no_published_establishments`. Run the `catalog-health` action of the Verified establishment catalog workflow for the full report, then follow docs/production-pipeline.md.",
+    "mimeType": "text/markdown"
+  },
+  "userLabels": {
+    "application": "paloma",
+    "environment": "production"
+  },
+  "conditions": [
+    {
+      "displayName": "Worker reports an unhealthy catalog",
+      "conditionMatchedLog": {
+        "filter": "resource.type=\"cloud_run_job\" AND resource.labels.job_name=\"paloma-pipeline-worker\" AND resource.labels.location=\"us-west1\" AND jsonPayload.event=\"catalog_health\" AND jsonPayload.healthy=false"
+      }
+    }
+  ],
+  "combiner": "OR",
+  "enabled": true,
+  "notificationChannels": [],
+  "alertStrategy": {
+    "notificationRateLimit": {
+      "period": "300s"
+    },
+    "notificationPrompts": [
+      "OPENED"
+    ],
+    "autoClose": "86400s"
+  }
+}

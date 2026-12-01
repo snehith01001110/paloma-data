@@ -42,6 +42,10 @@ class JobRequest:
     delay_seconds: int = 0
 
 
+# Lapsed leases are normally zero because renewal starts two weeks early; this bounds recovery.
+SWEEP_REDECISION_LIMIT = 5_000
+
+
 class PermanentJobError(RuntimeError):
     """A job cannot succeed without changing its payload or implementation."""
 
@@ -254,10 +258,7 @@ class PipelineJobHandler:
             return CatalogPipeline(self.db).refresh_candidate(candidate_id)
 
         if job.job_type == "catalog_sweep":
-            with self.db.connection() as conn:
-                withdrawn = CatalogRepository(self.db).withdraw_expired(conn)
-                conn.commit()
-            return {"expired_withdrawn": withdrawn}
+            return self._sweep_expired_leases()
 
         if job.job_type == "provider_links_sync":
             if not self.settings.yelp_api_key:
@@ -268,6 +269,45 @@ class PipelineJobHandler:
                 return ProviderLinkSync(self.db).run(api, city=city, limit=limit)
 
         raise PermanentJobError(f"Unsupported pipeline job type: {job.job_type}")
+
+    def _sweep_expired_leases(self) -> dict[str, Any]:
+        """Re-decide each lapsed publication, then withdraw anything still lapsed.
+
+        A lapsed lease can often be renewed from current evidence, for example when a manual
+        attestation expires but the open-evidence rule still holds. Re-deciding first avoids
+        hiding such a venue until a later run. The final withdrawal keeps the sweep fail-closed
+        when a re-decision errors or leaves a lapsed lease in place.
+        """
+        repository = CatalogRepository(self.db)
+        pipeline = CatalogPipeline(self.db)
+        with self.db.connection() as conn:
+            expired = repository.expired_publication_candidate_ids(
+                conn,
+                limit=SWEEP_REDECISION_LIMIT,
+            )
+        actions: dict[str, int] = {}
+        errors: list[str] = []
+        for candidate_id in expired:
+            try:
+                result = pipeline.refresh_candidate(candidate_id)
+            except (KeyboardInterrupt, SystemExit):
+                raise
+            except Exception as exc:
+                # The withdrawal below still removes this identity from consumer reads.
+                errors.append(f"{candidate_id}: {safe_error_summary(exc)}"[:300])
+                continue
+            action = str(result.get("publication_action") or "unknown")
+            actions[action] = actions.get(action, 0) + 1
+        with self.db.connection() as conn:
+            withdrawn = repository.withdraw_expired(conn)
+            conn.commit()
+        return {
+            "expired_redecided": len(expired),
+            "redecision_actions": actions,
+            "redecision_errors": len(errors),
+            "redecision_error_samples": errors[:5],
+            "expired_withdrawn": withdrawn,
+        }
 
 
 class PipelineWorker:
@@ -298,7 +338,7 @@ class PipelineWorker:
         self.poll_seconds = poll_seconds
         self.retry_base_seconds = retry_base_seconds
         self.retry_max_seconds = retry_max_seconds
-        self.event_sink = event_sink or _emit_event
+        self.event_sink = event_sink or emit_event
 
     def run(
         self,
@@ -359,7 +399,7 @@ class PipelineWorker:
                         job,
                         self.worker_id,
                         error_code=_error_code(exc),
-                        error_summary=_safe_error_summary(exc),
+                        error_summary=safe_error_summary(exc),
                         retryable=retryable,
                         retry_delay_seconds=self._retry_delay(job.attempt_no),
                     )
@@ -374,7 +414,7 @@ class PipelineWorker:
                         job,
                         state=failure["job_state"],
                         error_code=_error_code(exc),
-                        error_summary=_safe_error_summary(exc),
+                        error_summary=safe_error_summary(exc),
                     )
                 else:
                     counts["succeeded"] += 1
@@ -568,7 +608,7 @@ def _error_code(exc: Exception) -> str:
     return name[:100] or "worker_error"
 
 
-def _safe_error_summary(exc: Exception) -> str:
+def safe_error_summary(exc: Exception) -> str:
     summary = f"{type(exc).__name__}: {exc}"
     summary = re.sub(r"postgres(?:ql)?://[^\s@]+@", "postgresql://[redacted]@", summary)
     return summary[:2000] or type(exc).__name__
@@ -578,5 +618,6 @@ def _json(value: dict[str, Any]) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), default=str)
 
 
-def _emit_event(event: dict[str, Any]) -> None:
+def emit_event(event: dict[str, Any]) -> None:
+    """Write one structured log line; Cloud Run exposes it as jsonPayload for alerting."""
     print(_json(event), flush=True)

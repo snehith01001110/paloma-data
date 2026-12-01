@@ -210,15 +210,20 @@ and publication work. See [the expansion runbook](docs/expansion-runbook.md).
 
 ## Incremental operation
 
-The workflow has three independent paths:
+The workflow runs once a day. `paloma-data maintenance-plan` decides from each source's last
+successful snapshot what is due, so a failed or skipped run is retried the next day:
 
-- Weekdays: replace ABC/DataSF snapshots, geocode private legal evidence, reevaluate candidates,
-  immediately suppress hard negatives, and sweep expired verification leases.
-- Monthly: replace the bounded FSQ OS snapshot, refresh civic neighborhood polygons, and create
-  private candidates for newly discovered places. Overture is optional corroboration and cannot
-  block the core job.
-- Twice weekly: reevaluate open evidence, resolve due Yelp business IDs without storing Yelp
-  attributes, and suppress expired rows. New identities are never materialized by a schedule.
+- About every three days: replace ABC/DataSF snapshots, geocode private legal evidence, reevaluate
+  candidates, and immediately suppress hard negatives.
+- About every 30 days: replace the bounded FSQ OS, Overture, and Wikidata snapshots and civic
+  neighborhood polygons, then refresh open attributes. Metered work (licensed verification and the
+  bounded Yelp business-ID sync, which never stores Yelp attributes) runs only on the first UTC day
+  of the month.
+- Daily: queue renewals for verification leases with two weeks of runway left plus the expiry
+  sweep, then check live-details eligibility and catalog continuity.
+
+Each task runs even when an earlier one fails, and the job fails at the end so the failure stays
+visible. New identities are never materialized by a schedule.
 
 No GitHub push runs ingestion. Deployment and data mutation are deliberately separate.
 
@@ -229,10 +234,10 @@ active-job deduplication, worker leases, bounded retries, attempt audits, and te
 live in `ingest.pipeline_*`. Queue functions are available only to the scoped `paloma_ingest`
 database role; clients cannot enqueue work through the Data API.
 
-GitHub Actions retains a manual recovery drain for the same queue used by the managed Cloud Run
-worker. A queued
-candidate refresh may update or suppress an already materialized establishment but cannot publish
-a new identity. See [production pipeline operations](docs/production-pipeline.md) for deployment,
+The managed Cloud Run worker queues due lease renewals and the expiry sweep itself before each
+drain, so renewal continues even if the GitHub schedule stops. GitHub Actions retains a manual
+recovery drain for the same queue. A queued candidate refresh may update, republish, or suppress
+an already materialized establishment but cannot publish a new identity. See [production pipeline operations](docs/production-pipeline.md) for deployment,
 alerting, and capacity guidance.
 
 ## Commands

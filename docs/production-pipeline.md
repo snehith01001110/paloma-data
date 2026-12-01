@@ -75,8 +75,13 @@ paloma-data pipeline-worker --drain --max-jobs 50000 --fail-on-error
 Build the repository `Dockerfile` once and run that immutable image with:
 
 ```text
-pipeline-worker --drain --max-jobs 5000 --batch-size 1 --idle-timeout-seconds 120
+pipeline-worker --enqueue-maintenance --drain --max-jobs 5000 --batch-size 1 \
+  --idle-timeout-seconds 120 --fail-on-error --report-catalog-health
 ```
+
+`--enqueue-maintenance` queues due lease renewals and the expiry sweep before draining, and
+`--report-catalog-health` logs the structured `catalog_health` event used for alerting. Both keep
+lease continuity independent of the GitHub schedule.
 
 `deploy/cloud-run/worker-job.yaml.example` is the reviewed Cloud Run starting point. It deliberately
 contains project, image-digest, service-account, and secret placeholders because selecting a
@@ -109,30 +114,70 @@ reconciliation.
 
 ## Maintenance and expansion scheduling
 
-While catalog expansion is paused, the checked-in GitHub workflow refreshes regulatory evidence
-twice weekly, refreshes the larger durable open-source snapshots monthly, and performs this sequence:
+While catalog expansion is paused, the checked-in GitHub workflow has a single daily trigger.
+Separate cron entries shared one concurrency group, and GitHub keeps only one pending run per
+group, so overlapping schedules cancelled maintenance. Instead `paloma-data maintenance-plan`
+selects what is due from each source's last successful snapshot:
 
-1. Refresh specifically licensed verification evidence only for the existing materialized cohort
-   when configured.
-2. Stage ABC and DataSF twice weekly; stage FSQ OS when configured, Overture, Wikidata, and civic
-   boundaries monthly without discovering or publishing new establishments.
-3. Append rights-approved observations, resolve the existing cohort, clear expired durable hours,
-   report field coverage, and expose the hours re-verification queue.
-4. Queue published/suppressed cohort refreshes and a bounded provider-link sync.
-5. Leave scheduled publication disabled. A separate daily action queues the expiry sweep, and the
-   managed worker drains all queued work. Every scheduled maintenance invocation also runs
-   `live-details-health --require-healthy`; it fails if RLS hides an eligible provider link, if the
-   runtime can read provider attribute columns, or if any current publication cannot reach the
-   live-details eligibility path.
+1. Regulatory evidence (ABC and DataSF) when either snapshot is older than 60 hours.
+2. FSQ OS (when configured), Overture, Wikidata, and civic boundaries when their snapshot is older
+   than 29 days, followed by open-attribute enrichment. Nothing new is discovered or published.
+3. Metered work only on the first UTC day of the month: licensed verification of the existing
+   cohort when contractually configured, and the bounded Yelp business-ID sync.
+4. Every day: resolve fields, queue a full cohort refresh after any new evidence, queue lease
+   renewals and the expiry sweep, expose the hours re-verification queue, and report coverage.
 
-Keep that path enabled. The managed worker drains the queue every 12 hours, while the maintenance
-workflow retains `queue-work` only as disaster recovery. Expansion has no schedule: its separate
-GitHub workflow uses the `catalog-expansion` environment and a versioned release ID.
+Every task runs even when an earlier one fails, and the job fails at the end with an annotation
+naming each failed step. A failed source is therefore retried the next day, and it can never
+prevent lease renewal or the sweep. Afterward, `live-details-health --require-healthy` and
+`catalog-health --require-healthy` run even if maintenance failed.
+
+Scheduled publication stays disabled. The managed worker drains all queued work every 12 hours,
+and the maintenance workflow retains `queue-work` only as disaster recovery. Expansion has no
+schedule: its separate GitHub workflow uses the `catalog-expansion` environment and a versioned
+release ID.
 
 The expansion manifest is currently marked `development`, which permits one healthy UTC refresh
 week. Before production launch, set the phase to `production` and restore the two-week minimum;
 manifest validation rejects a production configuration below two weeks and the changed manifest
 hash invalidates previous authorizations.
+
+## Catalog continuity
+
+A published establishment stays visible only while its verification lease is current
+(`open_evidence` 45 days, `manual` 90 days). Continuity rests on three rules:
+
+- **Renew early.** Each worker execution queues a `candidate_refresh` for every publication whose
+  lease has 14 days or less of runway, and for rows withdrawn by lease expiry in the last 90 days.
+  Renewal re-decides each identity from evidence already in Postgres, so it does not wait for any
+  upstream download. An `open_evidence` lease is extended whenever the evidence still holds.
+- **Re-decide before withdrawing.** The `catalog_sweep` job re-decides each lapsed publication
+  first, so a lease that current evidence can still renew (for example, an expired manual
+  attestation whose open-evidence rule holds) is extended without a gap. Anything still lapsed is
+  then withdrawn, so the sweep stays fail-closed.
+- **Alert on outcomes.** `catalog-health` checks results rather than any single job, so it catches
+  a failing source, a stopped scheduler, or a broken worker image alike.
+
+`manual` and `provider` leases are not extended by an ordinary refresh. Venues outside the
+open-evidence rule (wineries, breweries, tasting rooms, distilleries, and bars operating under
+restaurant licenses) therefore need re-attestation through the `attest` workflow action before
+their lease expires. `catalog-health` forecasts each such lease at its expiry and reports the ones
+current evidence cannot renew as `leases_at_risk` two weeks ahead.
+
+`catalog-health` is unhealthy when any of these holds:
+
+| Problem | Meaning |
+| --- | --- |
+| `source_stale:<source>` | the last successful snapshot is older than the expansion manifest's freshness contract |
+| `renewal_overdue:<n>` | an `open_evidence` lease has under 7 days of runway, i.e. about 14 renewal attempts failed |
+| `leases_at_risk:<n>` | a manual or provider lease expires within 14 days and current evidence cannot renew it |
+| `expired_unswept:<n>` | a publication is still visible more than 25 hours after its lease lapsed |
+| `lapsed_24h:<n>` | publications were withdrawn by lease expiry in the last 24 hours |
+| `mass_suppression_24h:<n>` | more than 10% (and more than five) of publications were suppressed in 24 hours |
+| `no_published_establishments` | the consumer catalog is empty |
+| `forecast_errors:<n>` / `health_check_failed` | the check itself could not complete |
+
+Run the workflow's `catalog-health` action for the full report, including the at-risk venues.
 
 ## Alerts and operating thresholds
 
@@ -145,9 +190,10 @@ Alert when any of these conditions is true:
 - a running lease remains expired after two worker invocations;
 - the verified publication count falls unexpectedly or an invariant-risk counter becomes nonzero.
 - `live-details-health` is unhealthy or reports fewer eligible than expected publications.
+- the worker logs `catalog_health` with `healthy=false` (see [catalog continuity](#catalog-continuity)).
 
-Use `paloma-data pipeline-status` for queue/run state and `paloma-data catalog-status` for catalog
-truth and completeness. Retry a dead job by enqueueing a new reviewed request; do not edit queue
+Use `paloma-data pipeline-status` for queue/run state, `paloma-data catalog-status` for catalog
+truth and completeness, and `paloma-data catalog-health` for lease continuity and source freshness. Retry a dead job by enqueueing a new reviewed request; do not edit queue
 tables or job states directly.
 
 ## Capacity model

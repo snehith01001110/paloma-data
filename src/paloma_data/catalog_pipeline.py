@@ -545,8 +545,29 @@ class CatalogPipeline:
             conn.commit()
         return counters
 
-    def _evaluate_candidate(
-        self, conn, candidate_id: str
+    def forecast_candidate(self, candidate_id: str, *, at: datetime) -> CatalogDecision:
+        """Dry-run the production gate at a future instant; nothing is persisted.
+
+        Revalidation can write link and review rows as a side effect, so the whole
+        transaction is rolled back and only the decision leaves this method. Callers use it
+        to warn before a lease lapses into a state that the current evidence cannot renew.
+        """
+        with self.db.connection() as conn:
+            try:
+                conn.execute(
+                    "select pg_advisory_xact_lock(hashtext('paloma_candidate:' || %s))",
+                    (candidate_id,),
+                )
+                return self._current_decision(conn, candidate_id, now=at)
+            finally:
+                conn.rollback()
+
+    def _current_decision(
+        self,
+        conn,
+        candidate_id: str,
+        *,
+        now: datetime | None = None,
     ) -> CatalogDecision:
         anchor = self.repo.fsq_anchor(conn, candidate_id)
         if anchor is not None:
@@ -555,13 +576,19 @@ class CatalogPipeline:
             links = self._validated_links(conn, candidate_id, anchor)
         else:
             links = self.repo.linked_sources(conn, candidate_id)
-        decision = self._decide_candidate(
+        return self._decide_candidate(
             conn,
             candidate_id,
             links,
             self.repo.verifications(conn, candidate_id),
             mode="production",
+            now=now,
         )
+
+    def _evaluate_candidate(
+        self, conn, candidate_id: str
+    ) -> CatalogDecision:
+        decision = self._current_decision(conn, candidate_id)
         decision = self._apply_candidate_observations(conn, candidate_id, decision)
         self.repo.save_evaluation(conn, candidate_id, decision, mode="production")
         return decision
@@ -590,8 +617,9 @@ class CatalogPipeline:
         verifications: list[VerificationEvidence],
         *,
         mode: str,
+        now: datetime | None = None,
     ) -> CatalogDecision:
-        decision = decide_candidate(links, verifications, mode=mode)
+        decision = decide_candidate(links, verifications, now=now, mode=mode)
         if (
             decision.state == "verified"
             and self.repo.has_blocking_match_review(conn, candidate_id)
