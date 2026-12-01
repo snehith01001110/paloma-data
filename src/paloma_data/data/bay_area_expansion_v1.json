@@ -78,6 +78,24 @@
       "maximum_new_publications": 25
     },
     {
+      "release_id": "san-francisco-pilot-v2",
+      "label": "San Francisco follow-up pilot 1",
+      "cities": ["San Francisco"],
+      "maximum_new_publications": 25
+    },
+    {
+      "release_id": "san-francisco-pilot-v3",
+      "label": "San Francisco follow-up pilot 2",
+      "cities": ["San Francisco"],
+      "maximum_new_publications": 25
+    },
+    {
+      "release_id": "san-francisco-pilot-v4",
+      "label": "San Francisco follow-up pilot 3",
+      "cities": ["San Francisco"],
+      "maximum_new_publications": 25
+    },
+    {
       "release_id": "san-jose-pilot-v1",
       "label": "San Jose pilot",
       "cities": ["San Jose"],
