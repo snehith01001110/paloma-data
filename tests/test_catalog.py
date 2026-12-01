@@ -760,3 +760,117 @@ def test_empty_provider_regular_hours_do_not_prove_manufacturer_access():
 
     assert verification.outcome == "inconclusive"
     assert verification.checks["public_access"] is False
+
+
+def _license(code: str) -> SourceRecord:
+    return _abc(
+        source_record_id=f"123:{code}",
+        permitted_metadata={
+            "license_type": code,
+            "type_status": "ACTIVE",
+            "license_or_application": "LIC",
+        },
+    )
+
+
+def _reviewed(anchor: SourceRecord, *, days_ago: int, **overrides) -> VerificationEvidence:
+    return manual_attestation(
+        anchor,
+        reviewer="catalog-owner",
+        evidence_urls=("https://ellopo.example/visit",),
+        observed_at=NOW - timedelta(days=days_ago),
+        **overrides,
+    )
+
+
+def test_reviewed_tasting_room_carries_forward_on_unchanged_evidence():
+    # A winery tasting room can never use the open-evidence rule, so before continuity its
+    # venue disappeared 90 days after every human review.
+    fsq = _fsq(name="El Lopo Cellars", primary_type_slug="winery")
+    reviewed = _reviewed(fsq, days_ago=100, venue_type="tasting_room")
+
+    decision = decide_candidate(_links(fsq, _license("2")), [reviewed], now=NOW)
+
+    assert decision.state == "verified"
+    assert decision.verification_tier == "manual"
+    assert decision.reasons == ("all_hard_gates_passed", "manual_attestation_continued")
+    assert decision.resolved["primary_type_slug"] == "tasting_room"
+    assert decision.verified_at == NOW - timedelta(days=100)
+    assert decision.expires_at == NOW + timedelta(days=45)
+
+
+def test_continuity_renews_before_the_reviewed_lease_lapses():
+    fsq = _fsq()
+    due = _reviewed(fsq, days_ago=80)
+    fresh = _reviewed(fsq, days_ago=10)
+
+    renewed = decide_candidate(_links(fsq, _license("47")), [due], now=NOW)
+    unchanged = decide_candidate(_links(fsq, _license("47")), [fresh], now=NOW)
+
+    assert renewed.expires_at == NOW + timedelta(days=45)
+    assert renewed.reasons[-1] == "manual_attestation_continued"
+    assert unchanged.expires_at == fresh.expires_at
+    assert unchanged.reasons == ("all_hard_gates_passed",)
+
+
+def test_continuity_is_capped_one_year_after_the_human_review():
+    fsq = _fsq()
+
+    near_cap = decide_candidate(
+        _links(fsq, _license("47")), [_reviewed(fsq, days_ago=340)], now=NOW
+    )
+    at_cap = decide_candidate(
+        _links(fsq, _license("47")), [_reviewed(fsq, days_ago=365)], now=NOW
+    )
+
+    assert near_cap.expires_at == NOW + timedelta(days=25)
+    assert at_cap.state == "needs_verification"
+    assert at_cap.reason == "verification_expired_or_not_storable:v7"
+
+
+def test_continuity_stops_when_the_reviewed_name_or_address_changes():
+    reviewed = _reviewed(_fsq(), days_ago=100)
+
+    for changed in (_fsq(name="Different Wine Bar"), _fsq(address="99 Other St")):
+        decision = decide_candidate(_links(changed, _license("47")), [reviewed], now=NOW)
+
+        assert decision.state == "needs_verification"
+        assert decision.reason == "verification_expired_or_not_storable:v7"
+
+
+def test_a_later_failing_review_or_an_identity_override_needs_a_human_again():
+    fsq = _fsq()
+    passed = _reviewed(fsq, days_ago=120)
+    failed_later = _reviewed(fsq, days_ago=100, outcome="fail")
+    override = _reviewed(
+        fsq,
+        days_ago=100,
+        identity_override="consumer_identity_conflict",
+        note="Reviewed a consumer identity conflict",
+    )
+
+    after_failure = decide_candidate(
+        _links(fsq, _license("47")), [passed, failed_later], now=NOW
+    )
+    after_override = decide_candidate(_links(fsq, _license("47")), [override], now=NOW)
+
+    assert after_failure.state == "needs_verification"
+    assert after_override.state == "needs_verification"
+
+
+def test_continuity_still_requires_an_active_compatible_license():
+    fsq = _fsq()
+    reviewed = _reviewed(fsq, days_ago=100)
+    inactive = _abc(
+        source_record_id="123:47",
+        permitted_metadata={
+            "license_type": "47",
+            "type_status": "SUREND",
+            "license_or_application": "LIC",
+        },
+    )
+
+    decision = decide_candidate(_links(fsq, inactive), [reviewed], now=NOW)
+
+    assert decision.state == "withdrawn"
+    assert decision.reason == "abc_license_not_active:v7"

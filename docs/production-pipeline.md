@@ -158,11 +158,22 @@ A published establishment stays visible only while its verification lease is cur
 - **Alert on outcomes.** `catalog-health` checks results rather than any single job, so it catches
   a failing source, a stopped scheduler, or a broken worker image alike.
 
-`manual` and `provider` leases are not extended by an ordinary refresh. Venues outside the
-open-evidence rule (wineries, breweries, tasting rooms, distilleries, and bars operating under
-restaurant licenses) therefore need re-attestation through the `attest` workflow action before
-their lease expires. `catalog-health` forecasts each such lease at its expiry and reports the ones
-current evidence cannot renew as `leases_at_risk` two weeks ahead.
+Venues outside the open-evidence rule (wineries, breweries, tasting rooms, distilleries, and bars
+operating under restaurant licenses) depend on a human `manual` attestation. A passing attestation
+carries forward in 45-day leases while the evidence it reviewed is unchanged:
+
+- the same FSQ OS identity is still open, consumer-facing, free of hard-negative flags, and current;
+- its normalized name and address still equal the reviewed ones;
+- every other hard gate still passes, including an exact ACTIVE ABC license compatible with the
+  reviewed venue type;
+- no identity override was used, no later review failed, and the human review is under a year old.
+
+The reviewed time stays the human review time; the decision records
+`manual_attestation_continued`. A carried lease takes over only when it extends the current lease,
+so renewal happens before a 90-day attestation lapses. When any condition fails, or a year after
+the review, the venue needs re-attestation through the `attest` workflow action. `catalog-health`
+forecasts every manual and provider lease at its expiry and reports the ones current evidence
+cannot renew as `leases_at_risk` two weeks ahead.
 
 `catalog-health` is unhealthy when any of these holds:
 
